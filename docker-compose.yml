@@ -1,0 +1,210 @@
+version: '3.8'
+
+services:
+  # ============================================================
+  # 1. APACHE KAFKA (KRaft - Sin Zookeeper)
+  # ============================================================
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: ecom_kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - ecom-net
+
+  # ============================================================
+  # 2. APACHE FLINK - JobManager
+  # ============================================================
+  flink-jobmanager:
+    build: ./flink
+    container_name: ecom_flink_jm
+    ports:
+      - "8081:8081"
+    command: jobmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        rest.bind-address: 0.0.0.0
+        state.backend: rocksdb
+        state.checkpoints.dir: file:///tmp/flink-checkpoints
+        state.savepoints.dir: file:///tmp/flink-savepoints
+        execution.checkpointing.interval: 10000
+        execution.checkpointing.mode: EXACTLY_ONCE
+        execution.checkpointing.timeout: 60000
+        metrics.reporter.prom.class: org.apache.flink.metrics.prometheus.PrometheusReporter
+        metrics.reporter.prom.port: 9250
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - ecom-net
+
+  # ============================================================
+  # 3. APACHE FLINK - TaskManager
+  # ============================================================
+  flink-taskmanager:
+    build: ./flink
+    container_name: ecom_flink_tm
+    command: taskmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        taskmanager.memory.process.size: 1536m
+        taskmanager.memory.managed.fraction: 0.1
+        metrics.reporter.prom.class: org.apache.flink.metrics.prometheus.PrometheusReporter
+        metrics.reporter.prom.port: 9251
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    depends_on:
+      - flink-jobmanager
+    networks:
+      - ecom-net
+
+  # ============================================================
+  # 4. POSTGRESQL (Hot Store + Reverse Tracing)
+  # ============================================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: ecom_postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin
+      POSTGRES_DB: fraud_db
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d fraud_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - ecom-net
+
+  # ============================================================
+  # 5. FASTAPI - Mock Gateway de Mitigación
+  # ============================================================
+  fastapi-mitigation:
+    build: ./fastapi-mitigation
+    container_name: ecom_fastapi
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql://admin:admin@postgres:5432/fraud_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - ecom-net
+
+  # ============================================================
+  # 6. PROMETHEUS (Métricas del sistema)
+  # ============================================================
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: ecom_prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.retention.time=7d'
+    networks:
+      - ecom-net
+
+  # ============================================================
+  # 7. GRAFANA (Visualización)
+  # ============================================================
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: ecom_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_INSTALL_PLUGINS=grafana-piechart-panel
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+      - postgres
+    networks:
+      - ecom-net
+
+  # ============================================================
+  # 8. GRAFANA TEMPO (Distributed Tracing - Reverse Tracing)
+  # ============================================================
+  tempo:
+    image: grafana/tempo:2.2.0
+    container_name: ecom_tempo
+    ports:
+      - "3200:3200"    # Tempo API
+      - "4317:4317"    # OTLP gRPC
+      - "4318:4318"    # OTLP HTTP
+    volumes:
+      - ./tempo/tempo.yaml:/etc/tempo.yaml
+      - tempo_data:/tmp/tempo
+    command: ["-config.file=/etc/tempo.yaml"]
+    networks:
+      - ecom-net
+
+  # ============================================================
+  # 9. MINIO (Object Storage para Apache Iceberg - Cold Path)
+  # ============================================================
+  minio:
+    image: minio/minio:RELEASE.2024-01-01T16-36-33Z
+    container_name: ecom_minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ecom-net
+
+volumes:
+  pg_data:
+  grafana_data:
+  tempo_data:
+  minio_data:
+
+networks:
+  ecom-net:
+    driver: bridge
